@@ -1,10 +1,17 @@
-from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi import FastAPI, Depends, HTTPException, Query, Header
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import func, inspect, text
+from datetime import datetime, timedelta
+import os
+import secrets
 import models, schemas, auth, seed
 from database import engine
-import uuid
+
+BOOKING_FEE_KZT = int(os.getenv("BOOKING_FEE_KZT", "100"))
+KASPI_PHONE = os.getenv("KASPI_PHONE", "+77471237155")
+WHATSAPP_PHONE = os.getenv("WHATSAPP_PHONE", "+77055104531")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "qadam2025")
 
 models.Base.metadata.create_all(bind=engine)
 
@@ -29,12 +36,30 @@ def startup():
         if "is_active" not in {column["name"] for column in inspect(engine).get_columns("stores")}:
             with engine.begin() as connection:
                 connection.execute(text("ALTER TABLE stores ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT TRUE"))
-        if "request_key" not in {column["name"] for column in inspect(engine).get_columns("orders")}:
+        if engine.dialect.name == "postgresql":
             with engine.begin() as connection:
-                connection.execute(text("ALTER TABLE orders ADD COLUMN request_key VARCHAR"))
+                connection.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS request_key VARCHAR"))
+                connection.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_at TIMESTAMP"))
+                connection.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_code VARCHAR"))
+                connection.execute(text("ALTER TABLE orders ALTER COLUMN status SET DEFAULT 'pending'"))
+        else:
+            order_columns = {column["name"] for column in inspect(engine).get_columns("orders")}
+            with engine.begin() as connection:
+                if "request_key" not in order_columns:
+                    connection.execute(text("ALTER TABLE orders ADD COLUMN request_key VARCHAR"))
+                if "paid_at" not in order_columns:
+                    connection.execute(text("ALTER TABLE orders ADD COLUMN paid_at TIMESTAMP"))
+                if "pickup_code" not in order_columns:
+                    connection.execute(text("ALTER TABLE orders ADD COLUMN pickup_code VARCHAR"))
+        if engine.dialect.name == "postgresql":
+            with engine.begin() as connection:
+                connection.execute(text("ALTER TABLE orders ALTER COLUMN qr_code DROP NOT NULL"))
         with engine.begin() as connection:
             connection.execute(text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS ix_orders_request_key ON orders (request_key)"
+            ))
+            connection.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_orders_pickup_code ON orders (pickup_code)"
             ))
         seed.seed_if_empty(db)
     finally:
@@ -70,10 +95,14 @@ def serialize_bag(b: models.Bag):
 def serialize_order(o: models.Order):
     return {
         "id": o.id,
-        "qr_code": o.qr_code,
+        "booking_number": f"QF-{o.id}",
+        "qr_code": None if (o.qr_code or "").startswith("RESERVATION-") else o.qr_code,
         "status": o.status,
         "created_at": o.created_at,
+        "paid_at": o.paid_at,
+        "pickup_code": o.pickup_code if o.status == "paid" else None,
         "user_id": o.user_id,
+        "bag_id": o.bag_id,
         "bags": {
             "title": o.bag.title if o.bag else "Surprise Bag",
             "pickup_start": o.bag.pickup_start if o.bag else "",
@@ -89,6 +118,39 @@ def serialize_order(o: models.Order):
     }
 
 
+def require_admin(x_admin_password: str = Header(default="", alias="X-Admin-Password")):
+    if not secrets.compare_digest(x_admin_password, ADMIN_PASSWORD):
+        raise HTTPException(status_code=403, detail="Әкімші құпиясөзі қате")
+
+
+def booking_payment_details():
+    return {
+        "booking_fee": BOOKING_FEE_KZT,
+        "kaspi_phone": KASPI_PHONE,
+        "whatsapp_phone": WHATSAPP_PHONE,
+    }
+
+
+def expire_stale_bookings(db: Session):
+    cutoff = datetime.utcnow() - timedelta(minutes=15)
+    stale_orders = (
+        db.query(models.Order)
+        .filter(models.Order.status == "pending", models.Order.created_at <= cutoff)
+        .with_for_update()
+        .all()
+    )
+    for order in stale_orders:
+        order.status = "cancelled"
+        bag = db.query(models.Bag).filter(models.Bag.id == order.bag_id).first()
+        if bag:
+            bag.quantity_available = (bag.quantity_available or 0) + 1
+            if bag.status == "sold_out":
+                bag.status = "active"
+    if stale_orders:
+        db.commit()
+    return len(stale_orders)
+
+
 @app.get("/")
 def root():
     return {"status": "ok", "app": "Qadam Food API"}
@@ -97,6 +159,11 @@ def root():
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/api/config/booking")
+def get_booking_config():
+    return booking_payment_details()
 
 
 @app.post("/api/register", response_model=schemas.Token)
@@ -266,58 +333,92 @@ def create_bag(bag: schemas.BagCreate, db: Session = Depends(auth.get_db)):
     return new_bag
 
 
-@app.post("/api/orders")
-def create_order(
+@app.post("/api/orders/reserve")
+def reserve_order(
     order: schemas.OrderCreate,
     db: Session = Depends(auth.get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
-    if order.request_key:
-        existing = (
-            db.query(models.Order)
-            .filter(models.Order.request_key == order.request_key)
-            .first()
+    expire_stale_bookings(db)
+    existing = (
+        db.query(models.Order)
+        .filter(
+            models.Order.user_id == current_user.id,
+            models.Order.bag_id == order.bag_id,
+            models.Order.status == "pending",
         )
-        if existing:
-            if existing.user_id != current_user.id or existing.bag_id != order.bag_id:
-                raise HTTPException(status_code=409, detail="Сұраныс кілті қолданылған")
-            return {
-                "order_id": existing.id,
-                "qr_code": existing.qr_code,
-                "points": current_user.points,
-            }
+        .order_by(models.Order.created_at.desc())
+        .first()
+    )
+    if existing:
+        return {
+            "order_id": existing.id,
+            "booking_number": f"QF-{existing.id}",
+            "status": existing.status,
+            **booking_payment_details(),
+        }
 
-    bag = db.query(models.Bag).filter(models.Bag.id == order.bag_id).first()
+    bag = (
+        db.query(models.Bag)
+        .filter(models.Bag.id == order.bag_id)
+        .with_for_update()
+        .first()
+    )
+    # Another request from the same customer may have reserved while this
+    # request waited for the bag row lock.
+    existing = (
+        db.query(models.Order)
+        .filter(
+            models.Order.user_id == current_user.id,
+            models.Order.bag_id == order.bag_id,
+            models.Order.status == "pending",
+        )
+        .order_by(models.Order.created_at.desc())
+        .first()
+    )
+    if existing:
+        return {
+            "order_id": existing.id,
+            "booking_number": f"QF-{existing.id}",
+            "status": existing.status,
+            **booking_payment_details(),
+        }
     if not bag or bag.quantity_available <= 0:
         raise HTTPException(status_code=400, detail="Пакет таусылған")
-
-    qr_code = f"QADAM-{str(uuid.uuid4())[:6].upper()}"
 
     new_order = models.Order(
         user_id=current_user.id,
         bag_id=bag.id,
-        qr_code=qr_code,
-        request_key=order.request_key,
+        # The old SQLite schema required qr_code; this unique legacy marker
+        # keeps upgrades compatible and is never returned to clients as a QR.
+        qr_code=f"RESERVATION-{secrets.token_hex(16)}",
+        status="pending",
     )
 
     bag.quantity_available -= 1
     if bag.quantity_available == 0:
         bag.status = "sold_out"
 
-    current_user.points = (current_user.points or 0) + 50
-
     db.add(new_order)
+    db.flush()
     db.commit()
     db.refresh(new_order)
 
-    return {"order_id": new_order.id, "qr_code": qr_code, "points": current_user.points}
+    return {
+        "order_id": new_order.id,
+        "booking_number": f"QF-{new_order.id}",
+        "status": new_order.status,
+        **booking_payment_details(),
+    }
 
 
+@app.get("/api/orders/me")
 @app.get("/api/orders")
 def get_orders(
     db: Session = Depends(auth.get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
+    expire_stale_bookings(db)
     orders = (
         db.query(models.Order)
         .filter(models.Order.user_id == current_user.id)
@@ -328,19 +429,105 @@ def get_orders(
 
 
 @app.get("/api/admin/orders")
-def get_admin_orders(db: Session = Depends(auth.get_db)):
-    orders = db.query(models.Order).order_by(models.Order.created_at.desc()).all()
+def get_admin_orders(
+    status: str = Query(default=""),
+    db: Session = Depends(auth.get_db),
+    _admin: None = Depends(require_admin),
+):
+    expire_stale_bookings(db)
+    valid_statuses = {"pending", "paid", "completed", "cancelled"}
+    if status and status not in valid_statuses:
+        raise HTTPException(status_code=422, detail="Тапсырыс күйі дұрыс емес")
+    query = db.query(models.Order)
+    if status:
+        query = query.filter(models.Order.status == status)
+    orders = query.order_by(models.Order.created_at.desc()).all()
     return [serialize_order(o) for o in orders]
 
 
-@app.put("/api/orders/{order_id}/complete")
-def complete_order(order_id: int, db: Session = Depends(auth.get_db)):
-    order = db.query(models.Order).filter(models.Order.id == order_id).first()
+@app.post("/api/admin/orders/{order_id}/confirm")
+def confirm_booking(
+    order_id: int,
+    db: Session = Depends(auth.get_db),
+    _admin: None = Depends(require_admin),
+):
+    expire_stale_bookings(db)
+    order = (
+        db.query(models.Order)
+        .filter(models.Order.id == order_id)
+        .with_for_update()
+        .first()
+    )
     if not order:
-        raise HTTPException(status_code=404, detail="Заказ табылмады")
+        raise HTTPException(status_code=404, detail="Бронь табылмады")
+    if order.status == "paid" and order.pickup_code:
+        return {"order_id": order.id, "booking_number": f"QF-{order.id}", "pickup_code": order.pickup_code}
+    if order.status != "pending":
+        raise HTTPException(status_code=409, detail="Растауға болатын күту броні жоқ")
+
+    for _ in range(20):
+        candidate = str(secrets.randbelow(900000) + 100000)
+        if not db.query(models.Order.id).filter(models.Order.pickup_code == candidate).first():
+            order.pickup_code = candidate
+            break
+    else:
+        raise HTTPException(status_code=503, detail="Бірегей код жасау мүмкін болмады")
+    order.status = "paid"
+    order.paid_at = datetime.utcnow()
+    db.commit()
+    return {"order_id": order.id, "booking_number": f"QF-{order.id}", "pickup_code": order.pickup_code}
+
+
+@app.post("/api/admin/redeem")
+def redeem_pickup_code(
+    payload: schemas.PickupCodeRedeem,
+    db: Session = Depends(auth.get_db),
+    _admin: None = Depends(require_admin),
+):
+    code = payload.code.strip()
+    if len(code) != 6 or not code.isdigit():
+        raise HTTPException(status_code=422, detail="Код 6 саннан тұруы керек")
+    order = (
+        db.query(models.Order)
+        .filter(models.Order.pickup_code == code)
+        .with_for_update()
+        .first()
+    )
+    if not order:
+        raise HTTPException(status_code=404, detail="Мұндай алу коды табылмады")
+    if order.status != "paid":
+        message = "Бұл кодпен тапсырыс бұрын алынған" if order.status == "completed" else "Бұл бронь белсенді емес"
+        raise HTTPException(status_code=409, detail=message)
     order.status = "completed"
     db.commit()
-    return {"message": "Order completed"}
+    return {"message": "Тапсырыс сәтті берілді", "booking_number": f"QF-{order.id}"}
+
+
+@app.post("/api/admin/orders/{order_id}/cancel")
+def cancel_booking(
+    order_id: int,
+    db: Session = Depends(auth.get_db),
+    _admin: None = Depends(require_admin),
+):
+    expire_stale_bookings(db)
+    order = (
+        db.query(models.Order)
+        .filter(models.Order.id == order_id)
+        .with_for_update()
+        .first()
+    )
+    if not order:
+        raise HTTPException(status_code=404, detail="Бронь табылмады")
+    if order.status != "pending":
+        raise HTTPException(status_code=409, detail="Тек төлемі күтілген броньнан бас тартуға болады")
+    order.status = "cancelled"
+    bag = db.query(models.Bag).filter(models.Bag.id == order.bag_id).first()
+    if bag:
+        bag.quantity_available = (bag.quantity_available or 0) + 1
+        if bag.status == "sold_out":
+            bag.status = "active"
+    db.commit()
+    return {"message": "Броньнан бас тартылды", "booking_number": f"QF-{order.id}"}
 
 
 @app.delete("/api/stores/{store_id}")
