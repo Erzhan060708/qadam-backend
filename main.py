@@ -9,7 +9,6 @@ import models, schemas, auth, seed
 from database import engine
 
 BOOKING_FEE_KZT = int(os.getenv("BOOKING_FEE_KZT", "100"))
-KASPI_PHONE = os.getenv("KASPI_PHONE", "+77471237155")
 WHATSAPP_PHONE = os.getenv("WHATSAPP_PHONE", "+77055104531")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "qadam2025")
 
@@ -126,7 +125,8 @@ def require_admin(x_admin_password: str = Header(default="", alias="X-Admin-Pass
 def booking_payment_details():
     return {
         "booking_fee": BOOKING_FEE_KZT,
-        "kaspi_phone": KASPI_PHONE,
+        "payment_method": "kaspi_ip_qr",
+        "merchant_name": "ИП Габидин",
         "whatsapp_phone": WHATSAPP_PHONE,
     }
 
